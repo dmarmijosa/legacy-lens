@@ -1,0 +1,64 @@
+[project]
+name = "legacy-lens"
+version = "0.1.0"
+description = "Multi-agent documentation and Q&A for legacy codebases (LangGraph, FastAPI, pgvector)"
+readme = "README.md"
+authors = [{ name = "Danny Armijos" }]
+license = "MIT"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.168.0",
+    "langchain-core>=1.9.4",
+    "numpy>=2.5.5",
+    "pgvector>=0.5.1",
+    "psycopg[binary,pool]>=3.3.10",
+    "pydantic-settings>=2.16.4",
+    "tree-sitter>=0.27.0",
+    "tree-sitter-java>=0.23.5",
+    "tree-sitter-javascript>=0.25.0",
+    "tree-sitter-python>=0.25.0",
+    "tree-sitter-typescript>=0.23.2",
+    "uvicorn[standard]>=0.56.0",
+]
+
+[project.optional-dependencies]
+anthropic = ["langchain-anthropic>=1.0"]
+openai = ["langchain-openai>=1.0"]
+google = ["langchain-google-genai>=3.0"]
+
+[project.scripts]
+legacy-lens = "legacy_lens:main"
+
+[build-system]
+requires = ["uv_build>=0.13.15,<0.14.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "httpx>=0.29.0",
+    "mypy>=2.4.1",
+    "pytest>=9.2.0",
+    "ruff>=0.17.7",
+]
+
+[tool.ruff]
+line-length = 110
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+ignore_missing_imports = true
+files = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["pg: requires a PostgreSQL+pgvector database (LL_TEST_DATABASE_URL)"]
+
+[[tool.mypy.overrides]]
+# Provider SDKs are optional extras; when not installed their types resolve to Any.
+module = "legacy_lens.rag.providers"
+warn_return_any = false

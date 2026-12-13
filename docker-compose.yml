@@ -1,0 +1,32 @@
+services:
+  db:
+    image: pgvector/pgvector:pg17
+    environment:
+      POSTGRES_USER: legacy
+      POSTGRES_PASSWORD: legacy
+      POSTGRES_DB: legacy_lens
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U legacy -d legacy_lens"]
+      interval: 3s
+      retries: 20
+
+  api:
+    build: .
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      LL_HOST: 0.0.0.0
+      LL_DATABASE_URL: postgresql://legacy:legacy@db:5432/legacy_lens
+    env_file:
+      - path: .env
+        required: false
+    ports:
+      - "8000:8000"
+
+volumes:
+  pgdata:
