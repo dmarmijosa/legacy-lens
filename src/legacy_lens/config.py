@@ -3,6 +3,7 @@
 from functools import lru_cache
 from typing import Literal
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 EmbeddingProvider = Literal["fake", "openai", "google"]
@@ -30,6 +31,18 @@ class Settings(BaseSettings):
 
     # Ingesting arbitrary server-side paths is only safe for local development.
     allow_local_paths: bool = False
+
+    # Documentation pipeline (LangGraph). Model specs are "provider:model", e.g.
+    # "anthropic:claude-haiku-5-5"; unset means chat_provider/chat_model.
+    analyzer_model: str | None = None
+    synthesizer_model: str | None = None
+    # USD per million tokens, by model name: {"claude-haiku-5-5": [1.0, 5.0]}
+    prices: dict[str, tuple[float, float]] = Field(default_factory=dict)
+    max_tokens_per_run: int = 300_000
+    max_concurrency: int = 4
+    max_modules: int = 60
+    module_max_files: int = 40
+    module_context_chars: int = 24_000
 
 
 @lru_cache

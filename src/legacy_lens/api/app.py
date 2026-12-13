@@ -1,29 +1,42 @@
 """HTTP API.
 
-POST /repos            index a public repository (or a local path in dev mode)
-POST /repos/{id}/ask   ask a question, get an answer with file:line citations
+POST /repos                       index a public repository (or a local path in dev mode)
+POST /repos/{id}/ask              ask a question, get an answer with file:line citations
+POST /repos/{id}/docs             start a documentation run (LangGraph), returns run_id
+GET  /runs/{id}                   run status, token usage and cost
+GET  /runs/{id}/events            progress as Server-Sent Events
+GET  /runs/{id}/docs/index.html   generated documentation (single page)
+GET  /runs/{id}/docs/{path}.md    generated Markdown files
 GET  /health
 """
 
+import asyncio
+import json
 import tempfile
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Annotated
 
 from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.responses import HTMLResponse, PlainTextResponse, StreamingResponse
 from langchain_core.embeddings import Embeddings
 from langchain_core.language_models import BaseChatModel
 from pydantic import BaseModel, Field, model_validator
 
 from legacy_lens import __version__
 from legacy_lens.config import Settings, get_settings
+from legacy_lens.graph.analyzer import FAKE_ANALYSIS
+from legacy_lens.graph.budget import BudgetTracker
+from legacy_lens.graph.pipeline import GraphDeps
+from legacy_lens.graph.runs import Run, RunRegistry
+from legacy_lens.graph.synthesizer import FAKE_OVERVIEW
 from legacy_lens.ingest.chunker import Chunker
 from legacy_lens.ingest.repo import RepoFetchError, clone
 from legacy_lens.rag.answer import answer_question
 from legacy_lens.rag.indexer import IndexReport, index_directory
-from legacy_lens.rag.providers import build_chat_model, build_embeddings
+from legacy_lens.rag.providers import NodeModel, build_chat_model, build_embeddings, build_node_model
 from legacy_lens.rag.store import ChunkStore, PgVectorChunkStore
 
 
@@ -34,6 +47,10 @@ class Services:
     embeddings: Embeddings
     chat: BaseChatModel
     chunker: Chunker
+    # Graph node models; default to ``chat`` when not given.
+    analyzer: NodeModel | None = None
+    synthesizer: NodeModel | None = None
+    runs: RunRegistry = field(default_factory=RunRegistry)
 
 
 class IndexRequest(BaseModel):
@@ -74,6 +91,27 @@ class AskResponse(BaseModel):
     sources: list[Source]
 
 
+class RunCreated(BaseModel):
+    run_id: str
+    events_url: str
+
+
+class RunInfo(BaseModel):
+    run_id: str
+    repo_id: str
+    status: str
+    error: str | None
+    usage: dict[str, object]
+    docs: list[str]
+
+
+# The generated page only needs inline styles and the Mermaid ESM bundle from jsDelivr.
+_DOCS_CSP = (
+    "default-src 'none'; script-src https://cdn.jsdelivr.net; style-src 'unsafe-inline'; "
+    "img-src data:; font-src data:; base-uri 'none'; form-action 'none'"
+)
+
+
 def get_services(request: Request) -> Services:
     services: Services = request.app.state.services
     return services
@@ -94,6 +132,10 @@ def create_app(services: Services | None = None) -> FastAPI:
                 embeddings=build_embeddings(settings),
                 chat=build_chat_model(settings),
                 chunker=Chunker(max_chunk_lines=settings.max_chunk_lines),
+                analyzer=build_node_model(settings, settings.analyzer_model, fake_response=FAKE_ANALYSIS),
+                synthesizer=build_node_model(
+                    settings, settings.synthesizer_model, fake_response=FAKE_OVERVIEW
+                ),
             )
             yield
             store.close()
@@ -160,5 +202,83 @@ def create_app(services: Services | None = None) -> FastAPI:
                 for i, h in enumerate(result.sources, start=1)
             ],
         )
+
+    def get_run(run_id: str, svc: Services) -> Run:
+        run = svc.runs.get(run_id)
+        if run is None:
+            raise HTTPException(404, "Unknown run_id")
+        return run
+
+    @app.post("/repos/{repo_id}/docs", response_model=RunCreated, status_code=202)
+    def start_docs(repo_id: str, svc: ServicesDep) -> RunCreated:
+        if not svc.store.repo_exists(repo_id):
+            raise HTTPException(404, "Unknown repo_id")
+        s = svc.settings
+        default = NodeModel(svc.chat, s.chat_model)
+
+        def make_deps(budget: BudgetTracker) -> GraphDeps:
+            return GraphDeps(
+                store=svc.store,
+                analyzer=svc.analyzer or default,
+                synthesizer=svc.synthesizer or default,
+                budget=budget,
+                settings=s,
+                title=f"Documentation for repository {repo_id}",
+            )
+
+        run = svc.runs.start(
+            repo_id,
+            make_deps,
+            BudgetTracker(max_tokens=s.max_tokens_per_run, prices=s.prices),
+            max_concurrency=s.max_concurrency,
+        )
+        return RunCreated(run_id=run.id, events_url=f"/runs/{run.id}/events")
+
+    @app.get("/runs/{run_id}", response_model=RunInfo)
+    def run_info(run_id: str, svc: ServicesDep) -> RunInfo:
+        run = get_run(run_id, svc)
+        return RunInfo(
+            run_id=run.id,
+            repo_id=run.repo_id,
+            status=run.status,
+            error=run.error,
+            usage=run.budget.snapshot(),
+            docs=sorted(run.docs),
+        )
+
+    @app.get("/runs/{run_id}/events")
+    async def run_events(run_id: str, svc: ServicesDep) -> StreamingResponse:
+        run = get_run(run_id, svc)
+
+        async def stream() -> AsyncIterator[str]:
+            sent = 0
+            while True:
+                events, finished = await asyncio.to_thread(run.wait_events, sent, 1.0)
+                for event in events:
+                    yield f"event: {event['type']}\ndata: {json.dumps(event)}\n\n"
+                sent += len(events)
+                if finished and not events:
+                    return
+                if not events:
+                    yield ": keep-alive\n\n"
+
+        return StreamingResponse(
+            stream(), media_type="text/event-stream", headers={"Cache-Control": "no-cache"}
+        )
+
+    @app.get("/runs/{run_id}/docs/index.html", response_class=HTMLResponse)
+    def docs_html(run_id: str, svc: ServicesDep) -> HTMLResponse:
+        run = get_run(run_id, svc)
+        if "index.html" not in run.docs:
+            raise HTTPException(409, f"Run is {run.status}; documentation not ready")
+        return HTMLResponse(run.docs["index.html"], headers={"Content-Security-Policy": _DOCS_CSP})
+
+    @app.get("/runs/{run_id}/docs/{path:path}")
+    def docs_markdown(run_id: str, path: str, svc: ServicesDep) -> PlainTextResponse:
+        run = get_run(run_id, svc)
+        # Docs live in memory: lookup by key, no filesystem access, no traversal.
+        if not path.endswith(".md") or path not in run.docs:
+            raise HTTPException(404, "Unknown document")
+        return PlainTextResponse(run.docs[path], media_type="text/markdown; charset=utf-8")
 
     return app

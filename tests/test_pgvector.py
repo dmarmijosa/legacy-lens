@@ -31,6 +31,10 @@ def test_index_and_search_roundtrip(sample_repo: Path) -> None:
         assert store.repo_exists(report.repo_id)
         assert not store.repo_exists("not-a-uuid")
 
+        listed = store.list_chunks(report.repo_id)
+        assert len(listed) == report.chunks
+        assert listed == sorted(listed, key=lambda c: (c.path, c.start_line))
+
         # Querying with a chunk's own embedding text must return that chunk first.
         target = "src/main/java/com/acme/LoginService.java"
         chunk = Chunker().chunk(SourceFile(target, "java", (sample_repo / target).read_text()))[0]

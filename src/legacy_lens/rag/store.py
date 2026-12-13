@@ -25,6 +25,7 @@ class ChunkStore(Protocol):
     def add_chunks(self, repo_id: str, chunks: list[Chunk], vectors: list[list[float]]) -> None: ...
     def search(self, repo_id: str, vector: list[float], k: int) -> list[ScoredChunk]: ...
     def repo_exists(self, repo_id: str) -> bool: ...
+    def list_chunks(self, repo_id: str) -> list[Chunk]: ...
 
 
 class InMemoryChunkStore:
@@ -43,6 +44,10 @@ class InMemoryChunkStore:
 
     def add_chunks(self, repo_id: str, chunks: list[Chunk], vectors: list[list[float]]) -> None:
         self._rows[repo_id].extend(zip(chunks, vectors, strict=True))
+
+    def list_chunks(self, repo_id: str) -> list[Chunk]:
+        rows = [c for c, _ in self._rows.get(repo_id, [])]
+        return sorted(rows, key=lambda c: (c.path, c.start_line))
 
     def search(self, repo_id: str, vector: list[float], k: int) -> list[ScoredChunk]:
         scored = [ScoredChunk(c, _cosine(vector, v)) for c, v in self._rows.get(repo_id, [])]
@@ -157,6 +162,15 @@ class PgVectorChunkStore:
                 " content, embedding) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
                 rows,
             )
+
+    def list_chunks(self, repo_id: str) -> list[Chunk]:
+        with self._pool.connection() as conn, conn.cursor(row_factory=dict_row) as cur:
+            cur.execute(
+                "SELECT path, language, kind, symbol, start_line, end_line, content FROM chunks"
+                " WHERE repo_id = %s ORDER BY path, start_line",
+                (repo_id,),
+            )
+            return [Chunk(**r) for r in cur.fetchall()]
 
     def search(self, repo_id: str, vector: list[float], k: int) -> list[ScoredChunk]:
         with self._pool.connection() as conn, conn.cursor(row_factory=dict_row) as cur:

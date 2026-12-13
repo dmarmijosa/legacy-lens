@@ -68,3 +68,35 @@ def test_local_paths_disabled_by_default(sample_repo: Path) -> None:
     )
     with TestClient(create_app(services)) as c:
         assert c.post("/repos", json={"local_path": str(sample_repo)}).status_code == 403
+
+
+def test_docs_run_streams_events_and_serves_docs(client: TestClient, sample_repo: Path) -> None:
+    repo_id = client.post("/repos", json={"local_path": str(sample_repo)}).json()["repo_id"]
+    res = client.post(f"/repos/{repo_id}/docs")
+    assert res.status_code == 202
+    run_id = res.json()["run_id"]
+
+    with client.stream("GET", f"/runs/{run_id}/events") as stream:
+        body = "".join(stream.iter_text())
+    events = [line.removeprefix("event: ") for line in body.splitlines() if line.startswith("event: ")]
+    assert events[0] == "started"
+    assert events[1] == "planned"
+    assert events.count("module_analyzed") == 3
+    assert events[-2:] == ["docs_written", "done"]
+
+    info = client.get(f"/runs/{run_id}").json()
+    assert info["status"] == "done"
+    assert info["usage"]["total_tokens"] > 0
+    assert "index.html" in info["docs"]
+
+    page = client.get(f"/runs/{run_id}/docs/index.html")
+    assert page.status_code == 200
+    assert "default-src 'none'" in page.headers["content-security-policy"]
+    md = next(d for d in info["docs"] if d.startswith("modules/"))
+    assert client.get(f"/runs/{run_id}/docs/{md}").status_code == 200
+    assert client.get(f"/runs/{run_id}/docs/../../etc/passwd.md").status_code == 404
+
+
+def test_docs_unknown_repo_and_run(client: TestClient) -> None:
+    assert client.post("/repos/nope/docs").status_code == 404
+    assert client.get("/runs/nope").status_code == 404
